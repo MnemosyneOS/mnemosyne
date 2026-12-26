@@ -1,5 +1,9 @@
 # 更新记录（Release Notes）
 
+## Unreleased
+
+- Optional `hydradb` graph store adapter. Talks to HydraDB over stdlib HTTP (`POST /v1/graphs/{graph_id}/query`), so the core install stays dependency-free. Vertex and edge ids are deterministic 63-bit integers; traversal is directed 1-hop BFS to stay inside HydraDB's OpenCypher subset.
+
 ## 8.1.0.post1（2026-10-26）
 
 **打包与文档补丁，引擎代码与 8.1.0 完全一致。**
