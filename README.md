@@ -307,9 +307,9 @@ lazily and tell you exactly which package is missing.
 | **stdlib HTTP** | `qdrant` `pinecone` `elasticsearch` `opensearch` `weaviate` `upstash_vector` `turbopuffer` |
 | **sdk** | `chroma` `pgvector` `milvus` `mongodb` `redis` `valkey` `azure_ai_search` `azure_mysql` `baidu` `cassandra` `databricks` `faiss` `langchain` `neptune` `oracledb` `s3_vectors` `supabase` `vertex_ai_vector_search` |
 
-### Graph stores (6)
+### Graph stores (7)
 
-`builtin` (native SQLite triples) · `neo4j` · `memgraph` · `neptune` · `kuzu` · `sparql` (any SPARQL 1.1 endpoint)
+`builtin` (native SQLite triples) · `neo4j` · `memgraph` · `neptune` · `kuzu` · `sparql` (any SPARQL 1.1 endpoint) · `hydradb`
 
 ### Rerankers (5)
 
@@ -511,11 +511,11 @@ mnemosyne/
 │   ├── multimodal.py    #   image / audio attachment parsing
 │   ├── events.py        #   persisted operation log
 │   └── client.py        #   embedded + HTTP transports
-├── providers/           # optional component adapters (72 in total)
+├── providers/           # optional component adapters (73 in total)
 │   ├── llms.py          #   20 LLM providers
 │   ├── embedders.py     #   13 embedder providers
 │   ├── vector_stores.py #   28 vector stores
-│   ├── graph_stores.py  #   6 graph stores
+│   ├── graph_stores.py  #   7 graph stores
 │   ├── rerankers.py     #   5 rerankers
 │   ├── vision.py        #   three image wire formats
 │   └── transport.py     #   stdlib HTTP + retries + credential redaction

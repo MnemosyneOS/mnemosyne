@@ -26,14 +26,32 @@ does not change the memory API.
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 from .base import GraphStoreProvider, ProviderUnavailable, _first_env
 from .transport import HttpError, request_json
 
 __all__ = ["BuiltinGraphStore", "Neo4jGraphStore", "MemgraphGraphStore",
            "NeptuneGraphStore", "KuzuGraphStore", "GenericSPARQLGraphStore",
-           "get_graph_store", "list_graph_store_providers"]
+           "HydraDBGraphStore", "get_graph_store", "list_graph_store_providers"]
+
+
+_HYDRADB_ID_MASK = 0x7FFF_FFFF_FFFF_FFFF
+
+
+def hydradb_vertex_id(name: str) -> int:
+    """Map an entity name to a caller-supplied 63-bit HydraDB vertex id."""
+    digest = hashlib.sha256(str(name).encode("utf-8")).digest()[:8]
+    return int.from_bytes(digest, "big") & _HYDRADB_ID_MASK
+
+
+def hydradb_edge_id(source: str, relation: str, target: str) -> int:
+    """Map a directed triple to a caller-supplied 63-bit HydraDB edge id."""
+    raw = f"{source}\0{relation}\0{target}".encode("utf-8")
+    digest = hashlib.sha256(raw).digest()[:8]
+    return int.from_bytes(digest, "big") & _HYDRADB_ID_MASK
 
 
 class BuiltinGraphStore(GraphStoreProvider):
@@ -499,6 +517,225 @@ class GenericSPARQLGraphStore(GraphStoreProvider):
         return 1
 
 
+class HydraDBGraphStore(GraphStoreProvider):
+    """HydraDB over its HTTP query endpoint (``POST /v1/graphs/{graph_id}/query``).
+
+    Uses the stdlib HTTP transport so no extra package is required.  HydraDB's
+    OpenCypher subset needs caller-supplied integer ids, directed relationship
+    patterns, and ``MERGE`` keys that contain only ``id``.
+    """
+
+    name = "hydradb"
+
+    def __init__(self, config: Optional[Dict[str, Any]] = None):
+        super().__init__(config)
+        url = (self.config.get("url")
+               or _first_env("MNEMOSYNE_GRAPH_STORE_HYDRADB_URL", "HYDRADB_URL"))
+        if not url:
+            raise ProviderUnavailable(
+                "hydradb", "url is required",
+                hint="Pass url in the hydradb config block or set HYDRADB_URL "
+                     "(e.g. http://localhost:8443).",
+            )
+        self.url = str(url).rstrip("/")
+        if not self.url.startswith("http"):
+            self.url = f"http://{self.url}"
+        self.token = (self.config.get("token") or self.config.get("api_key")
+                      or _first_env("MNEMOSYNE_GRAPH_STORE_HYDRADB_TOKEN",
+                                    "HYDRADB_TOKEN") or "")
+        self.graph_id = (self.config.get("graph_id") or self.config.get("database")
+                         or _first_env("MNEMOSYNE_GRAPH_STORE_HYDRADB_GRAPH_ID",
+                                       "HYDRADB_GRAPH_ID") or "default")
+        self.cell_id = (self.config.get("cell_id")
+                        or _first_env("MNEMOSYNE_GRAPH_STORE_HYDRADB_CELL_ID",
+                                      "HYDRADB_CELL_ID") or "cell-0")
+        self.namespace = (self.config.get("namespace")
+                          or _first_env("MNEMOSYNE_GRAPH_STORE_HYDRADB_NAMESPACE",
+                                        "HYDRADB_NAMESPACE") or "")
+        self.timeout = float(self.config.get("timeout", 60))
+        self.limit = int(self.config.get("limit", 200))
+        self.query_url = (
+            f"{self.url}/v1/graphs/{quote(str(self.graph_id), safe='')}/query"
+        )
+
+    def _headers(self) -> Dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if self.namespace:
+            headers["X-Graph-Namespace"] = str(self.namespace)
+        return headers
+
+    def _query(self, statement: str,
+               parameters: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        payload = request_json(
+            self.query_url,
+            payload={
+                "cell_id": self.cell_id,
+                "query": statement,
+                "parameters": parameters or {},
+            },
+            headers=self._headers(),
+            timeout=self.timeout,
+        )
+        if not isinstance(payload, dict):
+            raise HttpError(200, self.query_url, str(payload or ""),
+                            reason="invalid hydradb response")
+        error = payload.get("error")
+        if error:
+            raise HttpError(200, self.query_url, str(error),
+                            reason="hydradb error")
+        columns = payload.get("columns") or []
+        rows = payload.get("rows") or []
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            if isinstance(row, dict):
+                out.append(row)
+            elif isinstance(row, (list, tuple)):
+                out.append({
+                    columns[i]: row[i]
+                    for i in range(min(len(columns), len(row)))
+                })
+        return out
+
+    def add_edges(self, edges: List[Dict[str, Any]],
+                  memory_id: Optional[str] = None) -> None:
+        vertices: Dict[int, Dict[str, Any]] = {}
+        edge_rows: List[Dict[str, Any]] = []
+        for e in edges or []:
+            src = e.get("source") or e.get("from")
+            dst = e.get("target") or e.get("to")
+            rel = e.get("relation") or e.get("predicate") or "RELATED_TO"
+            if not src or not dst:
+                continue
+            src_s, dst_s, rel_s = str(src), str(dst), str(rel)
+            src_id = hydradb_vertex_id(src_s)
+            dst_id = hydradb_vertex_id(dst_s)
+            vertices[src_id] = {"vertex": src_id, "name": src_s}
+            vertices[dst_id] = {"vertex": dst_id, "name": dst_s}
+            edge_rows.append({
+                "source_vertex": src_id,
+                "target_vertex": dst_id,
+                "edge_id": hydradb_edge_id(src_s, rel_s, dst_s),
+                "relation": rel_s,
+                "memory_id": memory_id or "",
+            })
+        if not edge_rows:
+            return
+        self._query(
+            "UNWIND $rows AS row "
+            "MERGE (n {id: row.vertex}) "
+            "SET n:Entity, n.name = row.name",
+            {"rows": list(vertices.values())},
+        )
+        self._query(
+            "UNWIND $rows AS row "
+            "MATCH (s:Entity {id: row.source_vertex}), (d:Entity {id: row.target_vertex}) "
+            "MERGE (s)-[r:RELATED {id: row.edge_id}]->(d) "
+            "SET r.relation = row.relation, r.memory_id = row.memory_id",
+            {"rows": edge_rows},
+        )
+
+    def neighbors(self, entity: str, max_depth: int = 2) -> Dict[str, Any]:
+        depth = max(1, min(int(max_depth or 2), 5))
+        start_id = hydradb_vertex_id(str(entity))
+        frontier = {start_id}
+        visited = set()
+        nodes = {str(entity)}
+        edges: List[Dict[str, Any]] = []
+        seen = set()
+        outgoing = (
+            "MATCH (a:Entity {id: $id})-[r:RELATED]->(b:Entity) "
+            "RETURN a.name AS source, r.relation AS relation, b.name AS target, "
+            "b.id AS next_id LIMIT $limit"
+        )
+        incoming = (
+            "MATCH (b:Entity)-[r:RELATED]->(a:Entity {id: $id}) "
+            "RETURN b.name AS source, r.relation AS relation, a.name AS target, "
+            "b.id AS next_id LIMIT $limit"
+        )
+
+        for _ in range(depth):
+            if not frontier or len(edges) >= self.limit:
+                break
+            next_frontier = set()
+            for vid in list(frontier):
+                if vid in visited:
+                    continue
+                visited.add(vid)
+                remaining = self.limit - len(edges)
+                if remaining <= 0:
+                    break
+                for statement in (outgoing, incoming):
+                    rows = self._query(statement, {"id": vid, "limit": remaining})
+                    for row in rows:
+                        src = row.get("source")
+                        rel = row.get("relation")
+                        dst = row.get("target")
+                        if src is None or dst is None:
+                            continue
+                        key = (src, rel, dst)
+                        if key in seen:
+                            next_id = row.get("next_id")
+                            if next_id is not None:
+                                try:
+                                    nid = int(next_id)
+                                except (TypeError, ValueError):
+                                    nid = None
+                                if nid is not None and nid not in visited:
+                                    next_frontier.add(nid)
+                            continue
+                        seen.add(key)
+                        edges.append({"from": src, "relation": rel, "to": dst})
+                        nodes.add(src)
+                        nodes.add(dst)
+                        next_id = row.get("next_id")
+                        if next_id is not None:
+                            try:
+                                nid = int(next_id)
+                            except (TypeError, ValueError):
+                                nid = None
+                            if nid is not None and nid not in visited:
+                                next_frontier.add(nid)
+                        if len(edges) >= self.limit:
+                            break
+                    if len(edges) >= self.limit:
+                        break
+                if len(edges) >= self.limit:
+                    break
+            frontier = next_frontier - visited
+        return {"query": entity, "nodes": sorted(n for n in nodes if n), "edges": edges}
+
+    def delete_entity(self, entity: str) -> int:
+        vid = hydradb_vertex_id(str(entity))
+        outgoing = self._query(
+            "MATCH (a:Entity {id: $id})-[r:RELATED]->() RETURN count(r) AS removed",
+            {"id": vid},
+        )
+        incoming = self._query(
+            "MATCH ()-[r:RELATED]->(a:Entity {id: $id}) RETURN count(r) AS removed",
+            {"id": vid},
+        )
+        self._query(
+            "MATCH (a:Entity {id: $id})-[r:RELATED]->() DELETE r",
+            {"id": vid},
+        )
+        self._query(
+            "MATCH ()-[r:RELATED]->(a:Entity {id: $id}) DELETE r",
+            {"id": vid},
+        )
+        return self._count_removed(outgoing) + self._count_removed(incoming)
+
+    @staticmethod
+    def _count_removed(rows: List[Dict[str, Any]]) -> int:
+        if not rows:
+            return 0
+        try:
+            return int(rows[0].get("removed") or 0)
+        except (TypeError, ValueError, AttributeError):
+            return 0
+
+
 def _iri(name: str) -> str:
     return f"<{GenericSPARQLGraphStore.NS}{_slug(name)}>"
 
@@ -534,6 +771,7 @@ _REGISTRY: Dict[str, type] = {
     "neptune": NeptuneGraphStore,
     "kuzu": KuzuGraphStore,
     "sparql": GenericSPARQLGraphStore,
+    "hydradb": HydraDBGraphStore,
 }
 
 
